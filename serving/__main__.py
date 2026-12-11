@@ -578,10 +578,12 @@ def main():
                         'draft from per-position rates, one uniform draw per step, so '
                         'P(accepted >= i) is the curve -- same mean, different spread), '
                         'CUSTOM (user-defined)')
-    parser.add_argument('--request-routing-policy', type=str, choices=['LOAD', 'RR', 'RAND', 'CUSTOM'], default='LOAD',
+    parser.add_argument('--request-routing-policy', type=str,
+                        choices=['LOAD', 'RR', 'RAND', 'CUSTOM', 'LEAST', 'AGENTIX', 'LLMD', 'EFT'], default='LOAD',
                         help='request routing policy across instances: LOAD (vLLM-style weighted least-loaded, default), '
                         'RR (round-robin), RAND (random), CUSTOM (requires implementing '
-                        'the shipped NotImplementedError stub in serving/core/router.py)')
+                        'the shipped NotImplementedError stub in serving/core/router.py); '
+                        'project routers (serving/core/project_routers.py): LEAST, AGENTIX, LLMD, EFT')
     parser.add_argument('--expert-routing-policy', type=str,
                         choices=['BALANCED', 'RR', 'RAND', 'CUSTOM'],
                         default='BALANCED',
@@ -897,6 +899,11 @@ def main():
 
     # Controller for astra-sim process communication
     controller = Controller(total_npu, stderr_path=os.path.join(run_paths.inputs_root, "astra-sim.stderr"))
+    # Give each scheduler its GPU's memory bandwidth; the project routers use
+    # it as the GPU's relative speed (decode is memory-bandwidth-bound).
+    for inst_id, instance in enumerate(instances):
+        schedulers[inst_id].mem_bw = float(instance["npu_mem"]["mem_bw"])
+
     # Global Request Router
     router = Router(num_instances, schedulers, num_req, request_routing_policy)
     # Power Modeling if enabled

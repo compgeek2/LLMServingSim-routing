@@ -2,6 +2,57 @@ import bisect
 import json
 import random
 from .logger import get_logger
+from . import project_routers as PR
+
+# ---------------------------------------------------------------------------
+# Settings for the project routers (LEAST / AGENTIX / LLMD / EFT)
+# ---------------------------------------------------------------------------
+# EFT's decode_guess for a session's first call, before any call has finished.
+DEFAULT_DECODE_GUESS = 300
+# llm-d's saturation threshold in tokens_in_flight() (midterm value; re-tune).
+LLMD_TOKEN_LIMIT = 4096
+
+
+class SimGPUView(PR.GPUView):
+    """One instance, seen the way the midterm routers expect (interface.GPUView).
+
+    id      position in the scheduler list
+    speed   mem_bw / fastest instance's mem_bw (fastest = 1.0)
+    """
+
+    def __init__(self, router, idx, sched, speed):
+        self._r, self.id, self._s, self.speed = router, idx, sched, speed
+
+    def _outstanding(self):
+        return list(self._s.waiting) + list(self._s.running)
+
+    def outstanding_calls(self):
+        return len(self._s.waiting) + len(self._s.running)
+
+    def tokens_in_flight(self):
+        # Prompt + tokens generated so far, for every call waiting or running here.
+        return sum(q.num_tokens_reached for q in self._outstanding())
+
+    def cached(self, program_id):
+        # The router's own record of this session's context on this instance.
+        # Set when a call is routed here, grown when it finishes. Never evicted.
+        if program_id is None:
+            return 0
+        return self._r._session_cache.get(program_id, {}).get(self.id, 0)
+
+    def est_seconds_left(self, now):
+        # Time to drain this instance's queue: every outstanding call's remaining
+        # work added up, as if run one after another (the midterm engine's FIFO
+        # model), using each call's decode_guess -- never its true length.
+        total = 0.0
+        for q in self._outstanding():
+            guess = self._r._decode_guess_of.get(q.id, DEFAULT_DECODE_GUESS)
+            generated = max(q.num_tokens_reached - q.input, 0)
+            prefill_left = q.input if generated == 0 else 0
+            decode_left = max(guess - generated, 0)
+            total += prefill_left / PR.PREFILL_RATE + decode_left / PR.DECODE_RATE
+        return total / self.speed
+
 
 
 class Router:
@@ -44,9 +95,26 @@ class Router:
             self._select_instance = self._least_load_select
         elif self.routing_policy == "CUSTOM":
             self._select_instance = self._custom_select
+        elif self.routing_policy in ("LEAST", "AGENTIX", "LLMD", "EFT"):
+            self._select_instance = None   # routed by _project_select instead
         else:
             raise ValueError(f"Unknown routing_policy '{routing_policy}'. "
-                             "Supported: RR, RAND, LOAD, CUSTOM")
+                             "Supported: RR, RAND, LOAD, CUSTOM, LEAST, AGENTIX, LLMD, EFT")
+
+        # Project routers (midterm code, see project_routers.py)
+        self._project_policy = {
+            "LEAST": PR.LeastLoaded,
+            "AGENTIX": PR.Agentix,
+            "LLMD": lambda: PR.LLMD(LLMD_TOKEN_LIMIT),
+            "EFT": PR.Ours,
+        }.get(self.routing_policy, lambda: None)()
+        self._now_ns = 0
+        self._session_last = {}     # session_id -> instance of its previous call
+        self._session_cache = {}    # session_id -> {instance: cached context tokens}
+        self._session_outs = {}     # session_id -> output lengths of its finished calls
+        self._all_outs_sum, self._all_outs_n = 0, 0
+        self._decode_guess_of = {}  # request id -> decode_guess used when routed
+        self._routed = {}           # request id -> (session_id, instance, input_toks, output_len)
         self.logger = get_logger(self.__class__)
 
     # -----------------------------------------------------------------------
@@ -95,6 +163,56 @@ class Router:
 
     def _custom_select(self, schedulers, role):
         raise NotImplementedError("Implement custom routing policy.")
+
+    # -----------------------------------------------------------------------
+    # Project routers: build the midterm Call / GPUView objects and ask them
+    # -----------------------------------------------------------------------
+
+    def _decode_guess(self, req_data):
+        """EFT's estimate of this call's output tokens: the average output length
+        of this session's finished calls; for a first call, the average over all
+        finished calls so far (DEFAULT_DECODE_GUESS until anything has finished)."""
+        outs = self._session_outs.get(req_data.get("session_id"), [])
+        if outs:
+            return sum(outs) / len(outs)
+        if self._all_outs_n:
+            return self._all_outs_sum / self._all_outs_n
+        return float(DEFAULT_DECODE_GUESS)
+
+    def _project_select(self, schedulers, req_data):
+        fastest = max(s.mem_bw for s in schedulers)
+        gpus = [SimGPUView(self, i, s, s.mem_bw / fastest) for i, s in enumerate(schedulers)]
+        sid = req_data.get("session_id")
+        call = PR.Call(program_id=sid,
+                       context_tokens=req_data["input_toks"],
+                       prev_gpu_id=self._session_last.get(sid) if sid else None,
+                       decode_guess=self._decode_guess(req_data))
+        idx = self._project_policy.pick(call, gpus, self._now_ns / 1e9).id
+
+        # Remember what the routers will need later
+        rid = req_data["index"]
+        output_len = req_data["output_toks"] - req_data["input_toks"]  # output_toks is cumulative
+        self._decode_guess_of[rid] = call.decode_guess
+        self._routed[rid] = (sid, idx, req_data["input_toks"], output_len)
+        if sid is not None:
+            self._session_last[sid] = idx
+            cache = self._session_cache.setdefault(sid, {})
+            cache[idx] = max(cache.get(idx, 0), req_data["input_toks"])
+        return idx
+
+    def _record_finish(self, request_id):
+        """A call finished: its output length is now known to the router."""
+        info = self._routed.pop(request_id, None)
+        self._decode_guess_of.pop(request_id, None)
+        if info is None:
+            return
+        sid, idx, inp, out = info
+        self._all_outs_sum += out
+        self._all_outs_n += 1
+        if sid is not None:
+            self._session_outs.setdefault(sid, []).append(out)
+            cache = self._session_cache.setdefault(sid, {})
+            cache[idx] = max(cache.get(idx, 0), inp + out)   # context now includes the reply
 
     # -----------------------------------------------------------------------
     # Request loading and real-time routing
@@ -193,12 +311,16 @@ class Router:
         Returns the number of newly routed requests.
         """
         routed = 0
+        self._now_ns = current_time_ns
         while self._pending_idx < len(self._pending_requests):
             req_data = self._pending_requests[self._pending_idx]
             if req_data['arrival_time_ns'] > current_time_ns:
                 break
 
-            instance_id = self._select_instance(self.prefill_schedulers, "prefill")
+            if self._project_policy is not None:
+                instance_id = self._project_select(self.prefill_schedulers, req_data)
+            else:
+                instance_id = self._select_instance(self.prefill_schedulers, "prefill")
             sched = self.prefill_schedulers[instance_id]
 
             if sched.enable_prefix_caching:
@@ -240,6 +362,7 @@ class Router:
 
         For flat requests (not in a session), this is a no-op.
         """
+        self._record_finish(request_id)
         session_info = self._request_to_session.pop(request_id, None)
         if session_info is None:
             return
