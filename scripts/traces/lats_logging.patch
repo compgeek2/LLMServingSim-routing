@@ -1,0 +1,58 @@
+diff --git a/hotpot/models.py b/hotpot/models.py
+index e9ebe40..cbfd339 100644
+--- a/hotpot/models.py
++++ b/hotpot/models.py
+@@ -32,9 +32,32 @@ if api_base != "":
+     print("Warning: OPENAI_API_BASE is set to {}".format(api_base))
+     openai.api_base = api_base
+ 
++import json, time
++LOG_PATH = os.getenv("LATS_CALL_LOG", "")   # where to write the call log
++CURRENT_TASK = None                         # set by run.py for each task
++
+ @backoff.on_exception(backoff.expo, openai.error.OpenAIError)
+ def completions_with_backoff(**kwargs):
+-    return openai.ChatCompletion.create(**kwargs)
++    t_start = time.time()
++    res = openai.ChatCompletion.create(**kwargs)
++    t_end = time.time()
++    if LOG_PATH:
++        record = {
++            "workload": "lats",
++            "task_id": CURRENT_TASK,           # which HotpotQA question (= program)
++            "pid": os.getpid(),                 # which LATS process
++            "t_start": t_start, "t_end": t_end, # for ordering and tool-time gaps
++            "messages": kwargs["messages"],     # full prompt (for the predictor)
++            "n": kwargs.get("n", 1),
++            "max_tokens": kwargs.get("max_tokens"),
++            "prompt_tokens": res["usage"]["prompt_tokens"],
++            "completion_tokens_total": res["usage"]["completion_tokens"],
++            "outputs": [c["message"]["content"] for c in res["choices"]],
++            "finish_reasons": [c.get("finish_reason") for c in res["choices"]],
++        }
++        with open(LOG_PATH, "a") as f:
++            f.write(json.dumps(record) + "\n")
++    return res
+ 
+ def gpt(prompt, model="gpt-3.5-turbo", temperature=1.0, max_tokens=100, n=1, stop=None) -> list:
+     messages = [{"role": "user", "content": prompt}]
+diff --git a/hotpot/run.py b/hotpot/run.py
+index 6920d1d..035b242 100644
+--- a/hotpot/run.py
++++ b/hotpot/run.py
+@@ -4,6 +4,7 @@ import argparse
+ 
+ from hotpotqa import HotPotQATask
+ from models import gpt_usage
++import models
+ from lats import lats_search
+ from tot import dfs_search
+ from rap import mcts_search
+@@ -24,6 +25,7 @@ def run(args):
+     info = []
+ 
+     for i in range(args.task_start_index, args.task_end_index):
++        models.CURRENT_TASK = i
+         # solve
+         if args.algorithm == 'lats':
+             state, value, all_nodes, reward, em = lats_search(args, task, i, args.iterations, True)
