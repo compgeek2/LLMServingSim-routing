@@ -1,0 +1,15 @@
+Output-length bins (upper bounds): [64, 256, 768]
+  lats      train n= 2907  per bin: [66, 2841, 0, 0]  median len=100
+  lats      eval  n= 2913  per bin: [102, 2811, 0, 0]  median len=100
+  sharegpt  train n=  504  per bin: [39, 69, 285, 111]  median len=543
+  sharegpt  eval  n=  500  per bin: [34, 66, 276, 124]  median len=559
+
+Held-out accuracy: 0.909   (always guessing the most common bin: 0.843)
+  lats      accuracy: 0.960
+  sharegpt  accuracy: 0.612
+Confusion matrix (rows = true bin, columns = predicted bin):
+[[  23  107    6    0]
+ [  35 2809   32    1]
+ [   4   17  206   49]
+ [   0    1   59   64]]
+Representative length per bin (tokens): [40, 100, 543, 1078]
