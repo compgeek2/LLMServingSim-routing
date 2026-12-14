@@ -1,3 +1,5 @@
+> **CS2430 final project:** see [FINAL_PROJECT.md](FINAL_PROJECT.md) for our changes, setup, and how to reproduce the results.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/static/img/llmservingsim_full_primary_dark_transparent.png">
