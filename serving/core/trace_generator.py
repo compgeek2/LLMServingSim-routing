@@ -122,6 +122,7 @@ class TraceCtx:
     dp_token_counts: tuple = ()  # Authoritative padded model rows in DP-rank order.
     component_sizes: object = None  # Explicit selected-runtime logical boundaries.
     duration_replay_only: bool = False  # Explicitly bypasses any serving/capacity support claim.
+    slowdown: float = 1.0  # straggler: multiplies every layer's compute latency
 
 
 @dataclass
@@ -1198,7 +1199,7 @@ def _build_trace_ctx(hardware, model, config, tp_size, pp_size, local_ep, ep_tot
                      variant, kv_cache_dtype='auto',
                      runtime_max_num_batched_tokens=None, runtime_max_num_seqs=None,
                      tp_dim=None, ep_dim=None, dp_sum_total_len=0, dp_min_total_len=0, num_speculative_tokens=0,
-                     dp_rank=0, dp_token_counts=(), duration_replay_only=False):
+                     dp_rank=0, dp_token_counts=(), duration_replay_only=False, slowdown=1.0):
     if dp_rank < 0 or (gate is not None and (dp_rank + 1) * max(local_ep, 1) > ep_total):
         raise ValueError("DP member's local expert ranks exceed the EP group")
     model_type = config.get('model_type')
@@ -1245,6 +1246,7 @@ def _build_trace_ctx(hardware, model, config, tp_size, pp_size, local_ep, ep_tot
         num_speculative_tokens=num_speculative_tokens,
         component_sizes=_selected_component_sizes(perf_db, tp_size, config),
         duration_replay_only=duration_replay_only,
+        slowdown=slowdown,
     )
     if ctx.component_sizes is not None:
         from .component_sizes import validate_local_trace
@@ -1399,6 +1401,8 @@ def _emit_layer(ctx, bctx, layer_name, lines, power_acc, batch_tag='NONE', layer
         comm_type, comm_size = _shared_tp_collective(ctx, bctx, layer_name)
 
     wt_loc = get_device(ctx.placement, layer_num, layer_name, "weights")
+
+    latency_ns = int(latency_ns * ctx.slowdown)
 
     lines.append((layer_name, str(latency_ns), input_loc, str(inp), wt_loc,
                   str(wt), output_loc, str(out), comm_type, str(comm_size), batch_tag))
@@ -2372,7 +2376,7 @@ def _synthesize_trace(hardware, model, config, tp_size, pp_size, local_ep, ep_to
                       variant, kv_cache_dtype='auto',
                       runtime_max_num_batched_tokens=None, runtime_max_num_seqs=None,
                       tp_dim=None, ep_dim=None, dp_sum_total_len=0, dp_min_total_len=0,
-                      num_speculative_tokens=0, dp_rank=0, dp_token_counts=(), duration_replay_only=False):
+                      num_speculative_tokens=0, dp_rank=0, dp_token_counts=(), duration_replay_only=False, slowdown=1.0):
     ctx = _build_trace_ctx(hardware, model, config, tp_size, pp_size, local_ep, ep_total, node_id, fp,
                            placement, gate, enable_attn_offloading, power_model, pim_model, pd_type,
                            variant=variant, kv_cache_dtype=kv_cache_dtype,
@@ -2382,7 +2386,8 @@ def _synthesize_trace(hardware, model, config, tp_size, pp_size, local_ep, ep_to
                            dp_min_total_len=dp_min_total_len,
                            num_speculative_tokens=num_speculative_tokens, dp_rank=dp_rank,
                            dp_token_counts=dp_token_counts,
-                           duration_replay_only=duration_replay_only)
+                           duration_replay_only=duration_replay_only,
+                           slowdown=slowdown)
     bctx = _build_batch_ctx(batch, ctx)
 
     if ctx.component_sizes is not None:
@@ -2472,7 +2477,7 @@ def _synthesize_interleaved_trace(hardware, model, config, tp_size, pp_size, loc
                                   variant, kv_cache_dtype='auto',
                                   runtime_max_num_batched_tokens=None, runtime_max_num_seqs=None,
                                   tp_dim=None, ep_dim=None, dp_sum_total_len=0, dp_min_total_len=0,
-                                  num_speculative_tokens=0, dp_rank=0, dp_token_counts=(), duration_replay_only=False):
+                                  num_speculative_tokens=0, dp_rank=0, dp_token_counts=(), duration_replay_only=False, slowdown=1.0):
     ctx = _build_trace_ctx(hardware, model, config, tp_size, pp_size, local_ep, ep_total, node_id, fp,
                            placement, gate, enable_attn_offloading, power_model, pim_model, pd_type,
                            variant=variant, kv_cache_dtype=kv_cache_dtype,
@@ -2482,7 +2487,8 @@ def _synthesize_interleaved_trace(hardware, model, config, tp_size, pp_size, loc
                            dp_min_total_len=dp_min_total_len,
                            num_speculative_tokens=num_speculative_tokens, dp_rank=dp_rank,
                            dp_token_counts=dp_token_counts,
-                           duration_replay_only=duration_replay_only)
+                           duration_replay_only=duration_replay_only,
+                           slowdown=slowdown)
     if ctx.component_sizes is not None:
         raise NotImplementedError('Native DSA interleaved trace execution is not yet admitted')
     bctx1 = _build_batch_ctx(batches[0], ctx)
@@ -2628,7 +2634,7 @@ def generate_trace(batch, hardware, tp_size, pp_size, local_ep, ep_total, pd_typ
                    enable_sub_batch_interleaving=False, fp=16, dtype=None, kv_cache_dtype='auto',
                    tp_dim=None, ep_dim=None, dp_sum_total_len=0, dp_min_total_len=0, enable_block_copy=True, inputs_root=None,
                    num_speculative_tokens=0, gate_stats_path=None, dp_rank=0, dp_token_counts=(),
-                   *, duration_replay_only=False):
+                   *, duration_replay_only=False, slowdown=1.0):
 
     if type(duration_replay_only) is not bool:
         raise ValueError('duration_replay_only must be an explicit boolean')
@@ -2699,7 +2705,8 @@ def generate_trace(batch, hardware, tp_size, pp_size, local_ep, ep_total, pd_typ
                         dp_min_total_len=dp_min_total_len,
                         num_speculative_tokens=num_speculative_tokens, dp_rank=dp_rank,
                         dp_token_counts=tuple(dp_token_counts),
-                        duration_replay_only=duration_replay_only)
+                        duration_replay_only=duration_replay_only,
+                        slowdown=slowdown)
     if not enable_sub_batch_interleaving:
         rows, block_starts = _synthesize_trace(*synth_args, batch, max_len, **synth_kwargs)
     else:

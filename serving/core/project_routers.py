@@ -10,8 +10,10 @@ What each field means in LLMServingSim (all decided in router.py):
   Call.program_id      agentic session id (None for a standalone request)
   Call.context_tokens  prompt tokens of this call (input_toks)
   Call.prev_gpu_id     instance that ran this session's previous call
-  Call.decode_guess    estimated output tokens (average of the session's finished calls)
-  GPUView.speed        GPU memory bandwidth / fastest GPU's (decode is memory-bound)
+  Call.decode_guess    estimated output tokens (the trace's predicted_len if present,
+                       else the average of the session's finished calls)
+  Call.prompt_token_ids  prompt token ids, for EFT's KV-cache lookup (None if absent)
+  GPUView.speed        effective memory bandwidth (mem_bw / slowdown) / fastest GPU's
 """
 from dataclasses import dataclass
 from typing import List, Optional
@@ -19,12 +21,12 @@ from typing import List, Optional
 # ---------------------------------------------------------------------------
 # interface.py equivalents
 # ---------------------------------------------------------------------------
-# Tokens per second on a speed-1.0 GPU (the fastest one in the cluster).
-# TODO: calibrate for Llama-3.1-8B on the RTXPRO6000 from a single-instance,
-# low-load sim run: PREFILL_RATE ~ input_tokens / TTFT, DECODE_RATE ~ 1 / TPOT.
-# The current DECODE_RATE matches the ~19 ms TPOT seen in the Dec 10 smoke test.
-PREFILL_RATE = 20000.0
-DECODE_RATE = 50.0
+# EFT's cost model, on a speed-1.0 GPU (the fastest one in the cluster).
+# Calibrated with scripts/traces/calibrate_rates.py from no-straggler
+# simulator runs (Llama-3.1-8B, RTXPRO6000); the TPOT fit has R^2 = 0.82.
+PREFILL_RATE = 21149.0      # prompt tokens/s during prefill
+TPOT_BASE_S = 0.01132       # s per output token on a GPU with 1 active call
+TPOT_PER_SEQ_S = 0.000176   # extra s per output token per additional active call
 
 
 @dataclass
@@ -33,6 +35,7 @@ class Call:
     context_tokens: int
     prev_gpu_id: Optional[int]
     decode_guess: float
+    prompt_token_ids: Optional[list] = None   # only EFT reads this
 
 
 class GPUView:
@@ -43,7 +46,8 @@ class GPUView:
     def outstanding_calls(self) -> int: ...
     def tokens_in_flight(self) -> int: ...
     def cached(self, program_id) -> int: ...
-    def est_seconds_left(self, now: float) -> float: ...
+    def prefill_backlog(self) -> int: ...
+    def cached_prompt_tokens(self, call: "Call") -> int: ...
 
 
 # ---------------------------------------------------------------------------
@@ -113,11 +117,15 @@ class Ours:
     name = "ours"
 
     def estimate(self, call: Call, gpu: GPUView, now: float) -> float:
-        wait = gpu.est_seconds_left(now)                                  # time to drain the GPU's current queue
-        hit = min(gpu.cached(call.program_id), call.context_tokens)       # cached tokens we can reuse (never more than the prompt)
-        prefill = (call.context_tokens - hit) / PREFILL_RATE              # recompute only the uncached part
-        decode = call.decode_guess / DECODE_RATE                          # an estimate; true decode length is never used
-        return wait + (prefill + decode) / gpu.speed                      # slow GPU (speed < 1) takes longer
+        backlog = gpu.prefill_backlog()                                   # prompt tokens queued ahead of us (prefills run one after another)
+        hit = gpu.cached_prompt_tokens(call)                              # this prompt's tokens already in the GPU's KV cache
+        active = gpu.outstanding_calls()                                  # running + waiting calls
+        prefill = (backlog + max(0, call.context_tokens - hit)) / PREFILL_RATE
+        tpot = TPOT_BASE_S + TPOT_PER_SEQ_S * (active + 1)                # decode slows as more calls share the GPU (+1 = us)
+        decode = call.decode_guess * tpot                                 # an estimate; true decode length is never used
+        return (prefill + decode) / gpu.speed                             # slow GPU (speed < 1) takes longer
 
     def pick(self, call: Call, gpus: List[GPUView], now: float) -> GPUView:
-        return min(gpus, key=lambda gpu: self.estimate(call, gpu, now))
+        # Soonest estimated finish; ties go to fewer active calls, then lower index
+        return min(gpus, key=lambda gpu: (self.estimate(call, gpu, now),
+                                          gpu.outstanding_calls(), gpu.id))

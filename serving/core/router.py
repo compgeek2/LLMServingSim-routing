@@ -1,8 +1,10 @@
 import bisect
 import json
 import random
+from types import SimpleNamespace
 from .logger import get_logger
 from . import project_routers as PR
+from .kv_cache_manager import request_block_hashes
 
 # ---------------------------------------------------------------------------
 # Settings for the project routers (LEAST / AGENTIX / LLMD / EFT)
@@ -17,11 +19,15 @@ class SimGPUView(PR.GPUView):
     """One instance, seen the way the midterm routers expect (interface.GPUView).
 
     id      position in the scheduler list
-    speed   mem_bw / fastest instance's mem_bw (fastest = 1.0)
+    speed   effective bandwidth (mem_bw / per-instance slowdown) relative to
+            the fastest instance's (fastest = 1.0), so a straggler reads slower
     """
 
-    def __init__(self, router, idx, sched, speed):
+    def __init__(self, router, idx, sched, speed, hash_memo=None):
         self._r, self.id, self._s, self.speed = router, idx, sched, speed
+        # block_size -> this call's prompt block hashes, shared by the views
+        # built for one routing decision so the prompt is hashed once.
+        self._hash_memo = {} if hash_memo is None else hash_memo
 
     def _outstanding(self):
         return list(self._s.waiting) + list(self._s.running)
@@ -40,18 +46,38 @@ class SimGPUView(PR.GPUView):
             return 0
         return self._r._session_cache.get(program_id, {}).get(self.id, 0)
 
-    def est_seconds_left(self, now):
-        # Time to drain this instance's queue: every outstanding call's remaining
-        # work added up, as if run one after another (the midterm engine's FIFO
-        # model), using each call's decode_guess -- never its true length.
-        total = 0.0
-        for q in self._outstanding():
-            guess = self._r._decode_guess_of.get(q.id, DEFAULT_DECODE_GUESS)
-            generated = max(q.num_tokens_reached - q.input, 0)
-            prefill_left = q.input if generated == 0 else 0
-            decode_left = max(guess - generated, 0)
-            total += prefill_left / PR.PREFILL_RATE + decode_left / PR.DECODE_RATE
-        return total / self.speed
+    def prefill_backlog(self):
+        # Tokens still to prefill for calls WAITING here. A fresh call owes its
+        # whole prompt; a preempted one owes the sequence it has to recompute.
+        return sum(max(q.num_tokens_reached - q.num_computed_tokens, 0)
+                   for q in self._s.waiting)
+
+    def cached_prompt_tokens(self, call):
+        # This call's prompt tokens already resident in this instance's NPU KV
+        # cache, found the way the scheduler's get_computed_blocks() finds them:
+        # the same chained block hashes, looked up with the pool's read-only
+        # get_cached_block() and stopping at the first miss. Nothing is
+        # touched, allocated or evicted. Falls back to the router's own
+        # (never-evicting) record when the call carries no token ids.
+        kv = getattr(self._s, "kv", None)
+        if not call.prompt_token_ids or kv is None:
+            return min(self.cached(call.program_id), call.context_tokens)
+        if not kv.enable_caching:
+            return 0                       # the scheduler will not look either
+        bs = kv.block_size
+        hashes = self._hash_memo.get(bs)
+        if hashes is None:
+            probe = SimpleNamespace(block_hashes=None, input_hash_ids=call.prompt_token_ids,
+                                    output_hash_ids=None)
+            hashes = self._hash_memo[bs] = request_block_hashes(probe, bs)
+        # vLLM caps a hit at prompt - 1 tokens (one must be computed for logits)
+        max_blocks = max(call.context_tokens - 1, 0) // bs
+        hit_blocks = 0
+        for h in hashes[:max_blocks]:
+            if kv.npu_pool.get_cached_block(h) is None:
+                break
+            hit_blocks += 1
+        return hit_blocks * bs
 
 
 
@@ -85,6 +111,8 @@ class Router:
         # Agentic session dependency tracking
         self._deferred_sessions = {}     # session_id -> session state dict
         self._request_to_session = {}    # request_id -> (session_id, sub_request_index)
+        # Same mapping, never popped, so the per-request output CSV can report it.
+        self.request_sessions = {}       # request_id -> (session_id, sub_request_index)
         self._next_request_id = 0        # monotonic counter for unique request IDs
 
         if self.routing_policy == "RR":
@@ -113,7 +141,6 @@ class Router:
         self._session_cache = {}    # session_id -> {instance: cached context tokens}
         self._session_outs = {}     # session_id -> output lengths of its finished calls
         self._all_outs_sum, self._all_outs_n = 0, 0
-        self._decode_guess_of = {}  # request id -> decode_guess used when routed
         self._routed = {}           # request id -> (session_id, instance, input_toks, output_len)
         self.logger = get_logger(self.__class__)
 
@@ -169,9 +196,12 @@ class Router:
     # -----------------------------------------------------------------------
 
     def _decode_guess(self, req_data):
-        """EFT's estimate of this call's output tokens: the average output length
-        of this session's finished calls; for a first call, the average over all
+        """EFT's estimate of this call's output tokens: the trace's predicted_len
+        when the call carries one; otherwise the average output length of this
+        session's finished calls; for a first call, the average over all
         finished calls so far (DEFAULT_DECODE_GUESS until anything has finished)."""
+        if "predicted_len" in req_data:
+            return req_data["predicted_len"]
         outs = self._session_outs.get(req_data.get("session_id"), [])
         if outs:
             return sum(outs) / len(outs)
@@ -180,19 +210,22 @@ class Router:
         return float(DEFAULT_DECODE_GUESS)
 
     def _project_select(self, schedulers, req_data):
-        fastest = max(s.mem_bw for s in schedulers)
-        gpus = [SimGPUView(self, i, s, s.mem_bw / fastest) for i, s in enumerate(schedulers)]
+        eff = [s.mem_bw / getattr(s, "slowdown", 1.0) for s in schedulers]
+        fastest = max(eff)
+        hash_memo = {}
+        gpus = [SimGPUView(self, i, s, eff[i] / fastest, hash_memo)
+                for i, s in enumerate(schedulers)]
         sid = req_data.get("session_id")
         call = PR.Call(program_id=sid,
                        context_tokens=req_data["input_toks"],
                        prev_gpu_id=self._session_last.get(sid) if sid else None,
-                       decode_guess=self._decode_guess(req_data))
+                       decode_guess=self._decode_guess(req_data),
+                       prompt_token_ids=req_data.get("input_hash_ids"))
         idx = self._project_policy.pick(call, gpus, self._now_ns / 1e9).id
 
         # Remember what the routers will need later
         rid = req_data["index"]
         output_len = req_data["output_toks"] - req_data["input_toks"]  # output_toks is cumulative
-        self._decode_guess_of[rid] = call.decode_guess
         self._routed[rid] = (sid, idx, req_data["input_toks"], output_len)
         if sid is not None:
             self._session_last[sid] = idx
@@ -203,7 +236,6 @@ class Router:
     def _record_finish(self, request_id):
         """A call finished: its output length is now known to the router."""
         info = self._routed.pop(request_id, None)
-        self._decode_guess_of.pop(request_id, None)
         if info is None:
             return
         sid, idx, inp, out = info
@@ -264,6 +296,8 @@ class Router:
             'output_toks': int(row['input_toks'] + row['output_toks']),
             'arrival_time_ns': int(row['arrival_time_ns']),
         }
+        if 'predicted_len' in row:
+            req_data['predicted_len'] = float(row['predicted_len'])
         if enable_prefix_caching:
             req_data['input_hash_ids'] = row.get('input_tok_ids', [])
             req_data['output_hash_ids'] = row.get('output_tok_ids', [])
@@ -296,11 +330,14 @@ class Router:
             'session_id': session_id,
             'sub_request_index': 0,
         }
+        if 'predicted_len' in first:
+            req_data['predicted_len'] = float(first['predicted_len'])
         if enable_prefix_caching:
             req_data['input_hash_ids'] = first.get('input_tok_ids', [])
             req_data['output_hash_ids'] = first.get('output_tok_ids', [])
         self._pending_requests.append(req_data)
         self._request_to_session[base_id] = (session_id, 0)
+        self.request_sessions[base_id] = (session_id, 0)
 
         return len(sub_reqs)
 
@@ -391,12 +428,15 @@ class Router:
                 'session_id': session_id,
                 'sub_request_index': next_idx,
             }
+            if 'predicted_len' in next_sub:
+                req_data['predicted_len'] = float(next_sub['predicted_len'])
             if self._enable_prefix_caching:
                 req_data['input_hash_ids'] = next_sub.get('input_tok_ids', [])
                 req_data['output_hash_ids'] = next_sub.get('output_tok_ids', [])
             # Insert in sorted position after _pending_idx
             self._insert_pending_sorted(req_data)
             self._request_to_session[next_id] = (session_id, next_idx)
+            self.request_sessions[next_id] = (session_id, next_idx)
             session['next_index'] = next_idx + 1
         else:
             # Session complete — all sub-requests have been released

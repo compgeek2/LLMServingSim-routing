@@ -30,3 +30,11 @@ astra-sim/inputs/runs/
 .copilot/
 .aider*
 .continue/
+# generated: rebuild with scripts/traces/ (make_traces.sh, run_sweep.sh, run_e3.sh)
+workloads/final/
+results/E1/
+results/E2/
+results/E3/
+results/v1_fifo/
+results/*.log
+outputs/check_*

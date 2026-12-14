@@ -912,7 +912,10 @@ class Scheduler:
         return
 
     # save requests information to an output file
-    def save_output(self, output_file, is_append=False):
+    def save_output(self, output_file, is_append=False, request_sessions=None):
+        # request_sessions: request id -> (session_id, sub_request_index);
+        # requests not in it (flat requests) get empty session columns.
+        request_sessions = request_sessions or {}
         if not os.path.isabs(output_file):
             output_file = f'../{output_file}'
         output_dir = os.path.dirname(output_file)
@@ -927,10 +930,12 @@ class Scheduler:
             if not is_append:
                 writer.writerow(['instance id', 'request id', 'model', 'input', 'output', 
                                 'arrival', 'end_time', 'latency', 
-                                'queuing_delay', 'TTFT', 'TPOT', 'ITL'])
-            
+                                'queuing_delay', 'TTFT', 'TPOT', 'ITL',
+                                'session_id', 'sub_request_index'])
+
             # Write each request's information
             for req in self.done:
+                session_id, sub_request_index = request_sessions.get(req.id, ('', ''))
                 writer.writerow([
                     req.instance_id,
                     req.id,
@@ -943,7 +948,9 @@ class Scheduler:
                     req.queuing_delay,
                     req.ttft,
                     req.tpot,
-                    req.itl
+                    req.itl,
+                    session_id,
+                    sub_request_index
                 ])
 
 

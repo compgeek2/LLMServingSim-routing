@@ -281,6 +281,27 @@ def _resolve_mem_util(instance, cli_default):
         )
     return util
 
+def _resolve_slowdown(instance):
+    """Per-instance compute slowdown, used to model a straggler GPU.
+
+    1.0 = normal speed; 2.0 = every layer takes twice as long on this
+    instance. Only compute time is scaled; memory and cache size are unchanged.
+    """
+    slowdown = instance.get("slowdown", 1.0)
+    try:
+        slowdown = float(slowdown)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"slowdown for instance {instance.get('instance_id')} must be a number; "
+            f"got {slowdown!r}"
+        ) from None
+    if slowdown < 1.0:
+        raise ValueError(
+            f"slowdown for instance {instance.get('instance_id')} must be >= 1.0; "
+            f"got {slowdown}"
+        )
+    return slowdown
+
 
 def _rate_list(text):
     """argparse type for ``--spec-position-acceptance``: ``0.9,0.8,0.6``."""
@@ -325,6 +346,7 @@ def _build_instance_runtime_configs(instances, args, dtype_to_bits):
                 "enable_prefix_caching", args.enable_prefix_caching),
             "npu_memory_utilization": _resolve_mem_util(
                 instance, args.npu_memory_utilization),
+            "slowdown": _resolve_slowdown(instance),    
             "reserve_full_isl": instance.get("reserve_full_isl", args.reserve_full_isl),
             "async_scheduling": instance.get("async_scheduling", args.async_scheduling),
             "enable_local_offloading": instance.get(
@@ -877,6 +899,8 @@ def main():
             acceptance_model=_build_acceptance_model(
                 instance["model_name"], inst_cfg, instance["node_id"], instance_id),
         ))
+        # Expose the straggler slowdown so the router's speed estimate sees it.
+        schedulers[-1].slowdown = inst_cfg["slowdown"]
 
     # The derived KV capacity, not the utilization fraction, is what decides
     # memory pressure. It is per instance and only known once the schedulers
@@ -1182,6 +1206,7 @@ def main():
                                        dp_rank=dp_rank,
                                        enable_block_copy=inst_cfg["enable_block_copy"],
                                        inputs_root=run_paths.inputs_root,
+                                       slowdown=inst_cfg["slowdown"],
                                    num_speculative_tokens=(
                                        schedulers[instance_id].spec.N
                                        if schedulers[instance_id].spec else 0),
@@ -1274,6 +1299,7 @@ def main():
                                            dp_rank=dp_rank,
                                            enable_block_copy=inst_cfg["enable_block_copy"],
                                            inputs_root=run_paths.inputs_root,
+                                           slowdown=inst_cfg["slowdown"],
                                    num_speculative_tokens=(
                                        schedulers[instance_id].spec.N
                                        if schedulers[instance_id].spec else 0),
@@ -1323,6 +1349,7 @@ def main():
                                    tp_dim=instance["tp_dim"], ep_dim=instance["ep_dim"],
                                    enable_block_copy=inst_cfg["enable_block_copy"],
                                    inputs_root=run_paths.inputs_root,
+                                   slowdown=inst_cfg["slowdown"],
                                    num_speculative_tokens=(
                                        schedulers[instance_id].spec.N
                                        if schedulers[instance_id].spec else 0),
@@ -1639,7 +1666,8 @@ def main():
     if output_file != None:
         print(f"Saving each request's information to output file: {output_file}")
         for i in range(num_instances):
-            schedulers[i].save_output(output_file, is_append=False if i == 0 else True)
+            schedulers[i].save_output(output_file, is_append=False if i == 0 else True,
+                                      request_sessions=router.request_sessions)
 
     # ASTRA-Sim still has astra-sim.stderr in the run directory open while it
     # shuts down after its final lines; reap it before removing that directory.
