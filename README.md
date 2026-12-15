@@ -18,8 +18,11 @@ Llama-3.1-8B replicas, Poisson program arrivals, program-level token latency).
 
 Main result (2x straggler, mean of 2 seeds): EFT has ~9% lower average and
 13-19% (LATS) / ~40% (ShareGPT) lower P95/P99 program-level token latency than
-least-loaded, and its advantage grows with the straggler's slowdown. Full
-numbers: [`results/figures/tables.md`](results/figures/tables.md).
+least-loaded, and its advantage grows with the straggler's slowdown. At high
+concurrency (33-42 calls in flight on average, peaking at 140-170), EFT still
+cuts P95/P99 latency by 35-41% vs least-loaded; predicted or even true output
+lengths do not change its results. Full numbers:
+[`results/figures/tables.md`](results/figures/tables.md).
 
 ---
 
@@ -58,9 +61,9 @@ placeholder rates, FIFO wait) is kept as an ablation.
 | Replay ShareGPT conversations turn by turn, logging calls | `gen_sharegpt_sessions.py` | GPU machine |
 | Hidden state at the last prompt token after prefill | `extract_hidden.py` | GPU machine |
 | Train the length predictor (by-program split) | `train_predictor.py` | laptop (CPU) |
-| Call logs -> LLMServingSim session traces | `convert_traces.py`, `make_traces.sh`, `make_e3_traces.sh` | laptop |
+| Call logs -> LLMServingSim session traces | `convert_traces.py`, `make_traces.sh`, `make_e3_traces.sh`, `make_e4_traces.sh` | laptop |
 | Straggler configs for E2 | `make_e2_configs.py` | laptop |
-| Run the experiments | `run_sweep.sh` (E1, E2), `run_e3.sh` (E3) | simulator container |
+| Run the experiments | `run_sweep.sh` (E1, E2), `run_e3.sh` (E3), `run_e4.sh` (E4) | simulator container |
 | Calibrate EFT's constants | `calibrate_rates.py` | laptop |
 | Metric, tables, figures | `analyze_results.py`, `make_figures.py` | laptop |
 
@@ -141,11 +144,13 @@ python scripts/traces/train_predictor.py --hidden-dir ../traces/hidden --out-dir
 python scripts/traces/make_e2_configs.py
 bash scripts/traces/make_traces.sh         # E1/E2 traces: held-out programs, 4 rates x 2 seeds
 bash scripts/traces/make_e3_traces.sh      # E3 traces with predicted / oracle lengths
+bash scripts/traces/make_e4_traces.sh      # E4 traces (36 files)
 
 # --- simulator container ---
 mkdir -p results
 nohup bash scripts/traces/run_sweep.sh > results/sweep.log 2>&1 &   # E1 + E2: 104 runs
 nohup bash scripts/traces/run_e3.sh    > results/e3.log    2>&1 &   # E3: 24 runs, starts after the sweep
+nohup bash scripts/traces/run_e4.sh    > results/e4.log    2>&1 &   # E4: 48 runs, ~3 h
 
 # --- host (venv), when both logs end with "all finished" ---
 python scripts/traces/analyze_results.py   # -> results/summary.csv
@@ -165,10 +170,12 @@ conversations 150-299; 2 seeds):
 | E1 | 5 routers x 4 arrival rates (LATS 0.1-0.8, ShareGPT 1-8 programs/s) | 2x straggler |
 | E2 | LEAST vs EFT x slowdown 1.0 / 1.5 / 2.0 / 3.0 | rate LATS 0.2, ShareGPT 2 |
 | E3 | EFT with no / predicted / oracle output lengths | 2x straggler |
+| E4 | LEAST vs EFT with no / predicted / true lengths x 16, 32, 64 programs/s, on ShareGPT and a Mixed workload (held-out LATS + ShareGPT programs interleaved) | 2x straggler |
 
 **Metric** (`analyze_results.py`): per program, (end of its last call - its
 arrival) / tokens it generated, as in Agentix; reported as avg / P95 / P99 over
-programs and averaged over seeds.
+programs and averaged over seeds. It also reports concurrency (calls in
+flight: time-averaged and peak).
 
 **Re-calibrate EFT** (optional): after the E2 runs exist,
 `python scripts/traces/calibrate_rates.py` prints `PREFILL_RATE`, `TPOT_BASE_S`
@@ -187,9 +194,9 @@ and `TPOT_PER_SEQ_S` from the no-straggler LEAST runs; they go at the top of
 - **LATS n=5 calls**: LATS samples 5 answers per call; LLMServingSim sessions
   are chains, so each call is one request whose output is the longest sample.
   This under-counts decode work and keeps simulated load light.
-- **Light load**: each LATS program issues calls one at a time, so 20 programs
-  bound concurrency; router differences mostly reflect straggler avoidance
-  rather than queueing.
+- **Load**: E1-E3 run at light load (about 16 calls in flight). E4 raises it
+  to 33-42 on average (peaks 140-170) with mixed output lengths; EFT's
+  advantage holds there.
 - **EFT knows the true slowdown** (`mem_bw / slowdown`); a real router would
   estimate it from measured per-GPU latency, with delay and noise.
 - **Length predictor**: 61% held-out accuracy on ShareGPT (55% always guessing
@@ -197,6 +204,11 @@ and `TPOT_PER_SEQ_S` from the no-straggler LEAST runs; they go at the top of
   fall in one bin. At the tested load, predicted and even oracle lengths do not
   change EFT's results, because EFT routes around the straggler and the fast
   GPUs are identical.
+- **Length prediction does not help routing here**: the 2x speed gap dominates
+  the batching slowdown on busy fast GPUs, so the straggler is never the better
+  choice, and among identical fast GPUs a length guess scales every option
+  equally. Length information is more likely to help request ordering within a
+  GPU (e.g. shortest-job-first), which we leave to future work.
 - **ShareGPT source**: `sharegpt_V3_format.jsonl` from `shibing624/sharegpt_gpt4`
   (mean 3.35 turns, capped at 10), shorter than Agentix's ShareGPT programs.
 

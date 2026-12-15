@@ -29,7 +29,7 @@ LEN_LABEL = {"none": "no length info", "pred": "predicted lengths", "oracle": "o
 LEN_COLOR = dict(zip(LENINFO, ["#257de0", "#f47230", "#00b894"]))
 LEN_MARKER = dict(zip(LENINFO, ["o", "s", "^"]))
 METRICS = [("avg", "Average"), ("p95", "P95"), ("p99", "P99")]
-WL_LABEL = {"lats": "LATS (HotpotQA)", "sharegpt": "ShareGPT"}
+WL_LABEL = {"lats": "LATS (HotpotQA)", "sharegpt": "ShareGPT", "mixed": "Mixed (LATS + ShareGPT)"}
 TEXT, MUTED, GRID = "#1f1f1f", "#6b6b6b", "#e6e6e6"
 E2_RATE = {"lats": 0.2, "sharegpt": 2.0}        # rate E2 runs at (shared with E1)
 
@@ -41,8 +41,9 @@ def load():
         for r in csv.DictReader(f):
             key = (r["exp"], r["workload"], float(r["slowdown"]), r["length_info"],
                    float(r["rate"]), r["policy"])
-            groups[key].append({m: float(r[m]) for m, _ in METRICS})
-    return {k: ({m: sum(v[m] for v in vs) / len(vs) for m, _ in METRICS}, len(vs))
+            fields = [m for m, _ in METRICS] + [c for c in ("conc_avg", "conc_peak") if r.get(c)]
+            groups[key].append({m: float(r[m]) for m in fields})
+    return {k: ({m: sum(v[m] for v in vs) / len(vs) for m in vs[0]}, len(vs))
             for k, vs in groups.items()}
 
 
@@ -223,6 +224,54 @@ def fig_ablation(data, lines):
     lines.append("")
 
 
+E4_LINES = [("none", "LEAST", "LEAST", "#f47230", "s"),
+            ("none", "EFT", "EFT, no length info", "#257de0", "o"),
+            ("pred", "EFT", "EFT, predicted lengths", "#00b894", "^"),
+            ("oracle", "EFT", "EFT, true lengths", "#a0218c", "D")]
+
+
+def fig_e4(data, lines):
+    """E4: high concurrency, mixed lengths: LEAST vs EFT with no/pred/true lengths."""
+    wls = [w for w in ("sharegpt", "mixed") if any(k[0] == "E4" and k[1] == w for k in data)]
+    fig, axes = plt.subplots(len(wls), 2, figsize=(9, 3 * len(wls)), constrained_layout=True,
+                             squeeze=False)
+    lines.append("## E4: high concurrency, mixed output lengths (2x straggler, s/token)\n")
+    lines.append("conc = calls in flight across the cluster (time-averaged); peak = maximum.\n")
+    lines.append("| workload | rate | router | avg | P95 | P99 | conc | peak |")
+    lines.append("|---|---|---|---|---|---|---|---|")
+    for row, wl in enumerate(wls):
+        rates = sorted({k[4] for k in data if k[0] == "E4" and k[1] == wl})
+        for col, (m, mlabel) in enumerate(METRICS[:2]):
+            ax = axes[row][col]
+            for li, pol, label, color, marker in E4_LINES:
+                pts = [(r, data[("E4", wl, 2.0, li, r, pol)][0][m]) for r in rates
+                       if ("E4", wl, 2.0, li, r, pol) in data]
+                if pts:
+                    ax.plot(*zip(*pts), color=color, marker=marker, markersize=6,
+                            linewidth=2, label=label)
+            ax.set_xscale("log", base=2)
+            ax.set_xticks(rates)
+            ax.set_xticklabels([f"{r:g}" for r in rates])
+            style(ax, f"{WL_LABEL[wl]}: {mlabel}", "Latency (s/token)" if col == 0 else None)
+            if row == len(wls) - 1:
+                ax.set_xlabel("program arrival rate (programs/s)", fontsize=9, color=TEXT)
+        for r in rates:
+            for li, pol, label, _, _ in E4_LINES:
+                v = data.get(("E4", wl, 2.0, li, r, pol))
+                if v:
+                    d = v[0]
+                    lines.append(f"| {WL_LABEL[wl]} | {r:g} | {label} | {d['avg']:.4f} | "
+                                 f"{d['p95']:.4f} | {d['p99']:.4f} | "
+                                 f"{d.get('conc_avg', 0):.1f} | {d.get('conc_peak', 0):.0f} |")
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="outside lower center", ncol=4, frameon=False, fontsize=9)
+    fig.suptitle("E4: high concurrency with mixed output lengths (2x straggler, lower is better)",
+                 fontsize=11, color=TEXT)
+    fig.savefig(f"{OUT}/fig_E4_high_load.png", dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    lines.append("")
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     data = load()
@@ -235,6 +284,8 @@ def main():
         lines.append("## E3: not run yet\n")
     if any(k[5] == "EFT_v1" for k in data):
         fig_ablation(data, lines)
+    if any(k[0] == "E4" for k in data):
+        fig_e4(data, lines)
     open(f"{OUT}/tables.md", "w").write("\n".join(lines) + "\n")
     print(f"Wrote figures and tables.md to {OUT}/")
 

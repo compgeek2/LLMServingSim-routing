@@ -119,3 +119,34 @@ Improvement = (LEAST - EFT) / LEAST; positive means EFT is faster.
 | ShareGPT | 8 | EFT v1 (placeholder rates, FIFO wait) | 0.0171 | 0.0244 | 0.0300 |
 | ShareGPT | 8 | LEAST | 0.0168 | 0.0277 | 0.0288 |
 
+## E4: high concurrency, mixed output lengths (2x straggler, s/token)
+
+conc = calls in flight across the cluster (time-averaged); peak = maximum.
+
+| workload | rate | router | avg | P95 | P99 | conc | peak |
+|---|---|---|---|---|---|---|---|
+| ShareGPT | 16 | LEAST | 0.0173 | 0.0286 | 0.0327 | 40.1 | 140 |
+| ShareGPT | 16 | EFT, no length info | 0.0157 | 0.0164 | 0.0180 | 40.9 | 140 |
+| ShareGPT | 16 | EFT, predicted lengths | 0.0157 | 0.0163 | 0.0180 | 41.0 | 140 |
+| ShareGPT | 16 | EFT, true lengths | 0.0157 | 0.0164 | 0.0179 | 41.2 | 140 |
+| ShareGPT | 32 | LEAST | 0.0176 | 0.0285 | 0.0313 | 37.0 | 146 |
+| ShareGPT | 32 | EFT, no length info | 0.0161 | 0.0174 | 0.0189 | 41.7 | 146 |
+| ShareGPT | 32 | EFT, predicted lengths | 0.0161 | 0.0173 | 0.0186 | 42.1 | 146 |
+| ShareGPT | 32 | EFT, true lengths | 0.0161 | 0.0178 | 0.0195 | 42.0 | 146 |
+| ShareGPT | 64 | LEAST | 0.0175 | 0.0283 | 0.0302 | 36.4 | 148 |
+| ShareGPT | 64 | EFT, no length info | 0.0164 | 0.0179 | 0.0228 | 42.3 | 148 |
+| ShareGPT | 64 | EFT, predicted lengths | 0.0164 | 0.0187 | 0.0230 | 42.8 | 148 |
+| ShareGPT | 64 | EFT, true lengths | 0.0164 | 0.0187 | 0.0230 | 42.7 | 148 |
+| Mixed (LATS + ShareGPT) | 16 | LEAST | 0.0182 | 0.0311 | 0.0325 | 32.0 | 156 |
+| Mixed (LATS + ShareGPT) | 16 | EFT, no length info | 0.0170 | 0.0184 | 0.0199 | 33.0 | 156 |
+| Mixed (LATS + ShareGPT) | 16 | EFT, predicted lengths | 0.0170 | 0.0184 | 0.0202 | 33.1 | 156 |
+| Mixed (LATS + ShareGPT) | 16 | EFT, true lengths | 0.0169 | 0.0186 | 0.0197 | 32.9 | 156 |
+| Mixed (LATS + ShareGPT) | 32 | LEAST | 0.0186 | 0.0311 | 0.0319 | 32.7 | 164 |
+| Mixed (LATS + ShareGPT) | 32 | EFT, no length info | 0.0175 | 0.0190 | 0.0202 | 33.6 | 164 |
+| Mixed (LATS + ShareGPT) | 32 | EFT, predicted lengths | 0.0175 | 0.0189 | 0.0211 | 33.6 | 164 |
+| Mixed (LATS + ShareGPT) | 32 | EFT, true lengths | 0.0175 | 0.0189 | 0.0208 | 33.6 | 164 |
+| Mixed (LATS + ShareGPT) | 64 | LEAST | 0.0189 | 0.0315 | 0.0358 | 33.5 | 167 |
+| Mixed (LATS + ShareGPT) | 64 | EFT, no length info | 0.0179 | 0.0200 | 0.0231 | 34.0 | 168 |
+| Mixed (LATS + ShareGPT) | 64 | EFT, predicted lengths | 0.0180 | 0.0201 | 0.0247 | 33.9 | 168 |
+| Mixed (LATS + ShareGPT) | 64 | EFT, true lengths | 0.0179 | 0.0200 | 0.0237 | 34.0 | 167 |
+

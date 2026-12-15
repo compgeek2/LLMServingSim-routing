@@ -31,6 +31,9 @@ import random
 
 from transformers import AutoTokenizer
 
+# Last task_id of each workload's predictor-training split (train_predictor.py).
+HELDOUT_AFTER = {"lats": 19, "sharegpt": 149}
+
 
 def as_id_list(ids):
     """apply_chat_template returns a list or a dict-like, depending on version."""
@@ -90,6 +93,9 @@ def main():
     p.add_argument("--logs", nargs="+", required=True, help="call-log files or globs")
     p.add_argument("--task-range", nargs=2, type=int, metavar=("FIRST", "LAST"),
                    help="keep only programs with FIRST <= task_id <= LAST (train/eval split)")
+    p.add_argument("--heldout", action="store_true",
+                   help="keep only held-out programs (LATS task_id >= 20, ShareGPT >= 150); "
+                        "use instead of --task-range when mixing workloads")
     p.add_argument("--rate", type=float, required=True, help="program arrivals per second")
     p.add_argument("--seed", type=int, default=0, help="program order and arrival times")
     p.add_argument("--predictions", help="optional predictions.jsonl from the predictor")
@@ -104,6 +110,8 @@ def main():
     programs = collections.defaultdict(list)
     for c in load_calls(args.logs):
         tid = c["task_id"]
+        if args.heldout and tid <= HELDOUT_AFTER[c["workload"]]:
+            continue
         if args.task_range and not (args.task_range[0] <= tid <= args.task_range[1]):
             continue
         programs[(c["workload"], tid)].append(c)

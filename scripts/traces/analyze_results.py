@@ -26,7 +26,7 @@ import re
 import numpy as np
 
 NAME = re.compile(r"(?P<trace>.+)_sd(?P<sd>[\d.]+)_(?P<policy>[A-Z]+)\.csv$")
-TRACE = re.compile(r"(?P<wl>lats|sharegpt)_r(?P<rate>[\d.]+)_s(?P<seed>\d+)(?:_(?P<kind>pred|oracle))?$")
+TRACE = re.compile(r"(?P<wl>lats|sharegpt|mixed)_r(?P<rate>[\d.]+)_s(?P<seed>\d+)(?:_(?P<kind>pred|oracle))?$")
 
 _trace_cache = {}
 
@@ -48,11 +48,14 @@ def trace_tokens(trace):
 def program_latencies(path, trace):
     """Per-program token latency (s/token) for one result CSV."""
     toks, arrivals = trace_tokens(trace)
+    n_calls = collections.Counter(k[0] for k in toks)
     end = {}
     tokens = collections.Counter()
     calls = collections.Counter()
+    events = []                      # (time, +1/-1) per call, for concurrency
     with open(path) as f:
         for row in csv.DictReader(f):
+            events += [(int(row["arrival"]), 1), (int(row["end_time"]), -1)]
             sid = row["session_id"]
             if not sid:
                 continue
@@ -61,8 +64,18 @@ def program_latencies(path, trace):
             tokens[sid] += toks[(sid, idx)]
             calls[sid] += 1
     lat = [(end[s] - arrivals[s]) / 1e9 / tokens[s] for s in end if tokens[s] > 0]
-    complete = sum(calls[s] == sum(1 for k in toks if k[0] == s) for s in end)
-    return np.array(lat), len(end), complete, len(arrivals)
+    complete = sum(calls[s] == n_calls[s] for s in end)
+    # Calls in flight across the cluster: time-averaged over the run, and peak.
+    events.sort()
+    in_flight = peak = 0
+    area = 0
+    for (t, d), (t_next, _) in zip(events, events[1:] + [events[-1]]):
+        in_flight += d
+        peak = max(peak, in_flight)
+        area += in_flight * (t_next - t)
+    span = events[-1][0] - events[0][0]
+    conc_avg = area / span if span else 0.0
+    return np.array(lat), len(end), complete, len(arrivals), conc_avg, peak
 
 
 def main():
@@ -80,13 +93,14 @@ def main():
         t = TRACE.match(m["trace"]) if m else None
         if not t:
             continue
-        lat, n_prog, n_complete, n_expected = program_latencies(path, m["trace"])
+        lat, n_prog, n_complete, n_expected, conc_avg, conc_peak = program_latencies(path, m["trace"])
         rows.append({
             "exp": path.split(os.sep)[-2], "workload": t["wl"], "rate": float(t["rate"]),
             "seed": int(t["seed"]), "slowdown": float(m["sd"]), "policy": m["policy"] + tag,
             "length_info": t["kind"] or "none",
             "programs": n_prog, "complete": n_complete, "expected": n_expected,
             "avg": lat.mean(), "p95": np.percentile(lat, 95), "p99": np.percentile(lat, 99),
+            "conc_avg": conc_avg, "conc_peak": conc_peak,
         })
 
     if not rows:
@@ -103,15 +117,17 @@ def main():
     for r in rows:
         groups[(r["exp"], r["workload"], r["slowdown"], r["length_info"], r["rate"], r["policy"])].append(r)
     print(f"{'exp':3} {'workload':8} {'sd':>4} {'len':6} {'rate':>5} {'policy':8} "
-          f"{'seeds':>5} {'avg':>8} {'p95':>8} {'p99':>8}  programs done/expected")
+          f"{'seeds':>5} {'avg':>8} {'p95':>8} {'p99':>8} {'conc':>6} {'peak':>5}  programs done/expected")
     for k in sorted(groups):
         g = groups[k]
-        avg, p95, p99 = (np.mean([r[x] for r in g]) for x in ("avg", "p95", "p99"))
+        avg, p95, p99, conc, peak = (np.mean([r[x] for r in g])
+                                     for x in ("avg", "p95", "p99", "conc_avg", "conc_peak"))
         done = "/".join(f"{r['complete']}/{r['expected']}" for r in g)
         print(f"{k[0]:3} {k[1]:8} {k[2]:4.1f} {k[3]:6} {k[4]:5g} {k[5]:8} {len(g):5d} "
-              f"{avg:8.4f} {p95:8.4f} {p99:8.4f}  {done}")
+              f"{avg:8.4f} {p95:8.4f} {p99:8.4f} {conc:6.1f} {peak:5.0f}  {done}")
     print("\nLatency in seconds per generated token (lower is better). "
-          "Full table: results/summary.csv")
+          "conc = calls in flight across the cluster (time-averaged), "
+          "peak = maximum. Full table: results/summary.csv")
 
 
 if __name__ == "__main__":
