@@ -20,7 +20,7 @@ Main result (2x straggler, mean of 2 seeds): EFT has ~9% lower average and
 13-19% (LATS) / ~40% (ShareGPT) lower P95/P99 program-level token latency than
 least-loaded, and its advantage grows with the straggler's slowdown. At high
 concurrency (33-42 calls in flight on average, peaking at 140-170), EFT still
-cuts P95/P99 latency by 35-41% vs least-loaded; predicted or even true output
+cuts P95 latency by 37-43% and P99 by 25-45% vs least-loaded; predicted or even true output
 lengths do not change its results. Full numbers:
 [`results/figures/tables.md`](results/figures/tables.md).
 
@@ -117,10 +117,10 @@ mkdir -p /workspace/logs
 for s in 0 5 10 15 20 25 30 35; do e=$((s+5)); OPENAI_API_BASE=http://localhost:8000/v1 OPENAI_API_KEY=dummy LATS_CALL_LOG=/workspace/logs/lats_calls_${s}_${e}.jsonl nohup /workspace/lats-venv/bin/python run.py --backend gpt-3.5-turbo --algorithm lats --task_start_index $s --task_end_index $e --n_generate_sample 5 --n_evaluate_sample 1 --prompt_sample cot --temperature 1.0 --iterations 30 --log logs/full_${s}.log > /workspace/logs/lats_run_${s}.out 2>&1 & done
 
 # ShareGPT: 300 conversations replayed against the same server (ShareGPT V3 file)
-python gen_sharegpt_sessions.py --num-convs 300 --out /workspace/logs/sharegpt_calls.jsonl
+python /path/to/scripts/traces/gen_sharegpt_sessions.py --num-convs 300 --out /workspace/logs/sharegpt_calls.jsonl
 
 # After both finish: hidden states for every logged call (~15 min)
-python extract_hidden.py --logs '/workspace/logs/lats_calls_*.jsonl' \
+python /path/to/scripts/traces/extract_hidden.py --logs '/workspace/logs/lats_calls_*.jsonl' \
     /workspace/logs/sharegpt_calls.jsonl --out-dir /workspace/hidden
 ```
 
@@ -130,7 +130,7 @@ Outputs: `logs/lats_calls_*.jsonl` (5,820 calls, 40 questions),
 vLLM's exactly). Copy `logs/` and `hidden/` to `~/cs2430/traces/` on the laptop.
 
 **Released data:** the same files are attached to this repo's GitHub Release
-(`traces_and_hidden.tar.gz`). Unpack into `~/cs2430/traces/`.
+(`traces_and_hidden.tar.gz`, [download](https://github.com/compgeek2/LLMServingSim-routing/releases/download/v1.0/traces_and_hidden.tar.gz)). Unpack with `mkdir -p ~/cs2430/traces && tar xzf traces_and_hidden.tar.gz -C ~/cs2430/traces`.
 
 ---
 

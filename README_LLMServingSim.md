@@ -1,4 +1,4 @@
-> **CS2430 final project:** see [FINAL_PROJECT.md](FINAL_PROJECT.md) for our changes, setup, and how to reproduce the results.
+> **CS2430 final project:** see [README.md](README.md) for our changes, setup, and how to reproduce the results.
 
 <p align="center">
   <picture>
